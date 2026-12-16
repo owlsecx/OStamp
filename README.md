@@ -50,7 +50,6 @@ OStamp is an advanced service and application fingerprinting suite for reconnais
 ./OStamp 192.168.1.10 -p 22,80,443 -u --udp-timeout 3
 ./OStamp example.com --ssl --filtered -o stamp.txt
 ./OStamp 10.0.0.5 --no-probe --threads 200
-./OStamp --help
 ```
 
 ---

@@ -1,0 +1,13 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OStamp
+GenericName=Service Fingerprinting Suite
+Comment=Authorized service banner grabbing, TLS intel and dynamic port scoring (recon fingerprinting)
+Exec=x-terminal-emulator -e bash -c "sudo /usr/bin/OStamp; echo; read -n1 -r -p 'Press any key to close...'"
+Icon=/usr/share/icons/Owl.png
+Terminal=false
+Categories=ORecon;
+Keywords=OStamp;owlsec;fingerprint;banner;tls;recon;
+StartupNotify=true

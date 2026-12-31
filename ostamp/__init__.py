@@ -6,7 +6,7 @@
 #  Purpose   : Service detection · Banner grab · TLS intel · OS fingerprint
 #  Developer : Khaled.S.Haddad
 #  Website   : https://owlsec.org
-#  Version   : v1.0
+#  Version   : 2.0.0
 #  Year      : 2026
 #
 #  LEGAL NOTICE:

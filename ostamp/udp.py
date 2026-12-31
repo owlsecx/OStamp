@@ -1,7 +1,7 @@
-
-
 from __future__ import annotations
+
 from .deps import Optional, Tuple, asyncio, socket, time
+from .waiting import within
 from .constants import DEFAULT_UDP_RETRIES, DEFAULT_UDP_TIMEOUT
 
 # ═══════════════════════════════════════════════════════════════
@@ -13,34 +13,27 @@ class RealUDPHandler:
         self.timeout = timeout
         self.retries = retries
 
-    async def probe(self, ip: str, port: int,
-                    probe_data: Optional[bytes] = None) -> Tuple[Optional[bytes], float]:
+    async def probe(self, ip: str, port: int, probe_data: bytes) -> Tuple[Optional[bytes], str, float]:
+        """(answer, state, milliseconds). A connected socket learns from the
+        kernel when the host says that the port is closed."""
         start = time.time()
+        loop  = asyncio.get_running_loop()
+        state = "filtered"
         resp  = None
-        sock  = None
-        try:
-            loop = asyncio.get_event_loop()
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        with socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.setblocking(False)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("", 0))
-            if probe_data:
-                sock.sendto(probe_data, (ip, port))
-            for attempt in range(self.retries):
-                try:
-                    data = await asyncio.wait_for(
-                        loop.sock_recv(sock, 4096), timeout=self.timeout)
-                    resp = data
-                    break
-                except asyncio.TimeoutError:
-                    if attempt < self.retries - 1:
-                        await asyncio.sleep(0.1 * (attempt + 1))
-                        if probe_data:
-                            sock.sendto(probe_data, (ip, port))
-        except Exception:
-            pass
-        finally:
-            if sock:
-                try: sock.close()
-                except Exception: pass
-        return resp, (time.time() - start) * 1000
+            try:
+                sock.connect((ip, port))
+                for _ in range(self.retries):
+                    sock.send(probe_data)
+                    try:
+                        resp  = await within(self.timeout, loop.sock_recv(sock, 4096))
+                        state = "open"
+                        break
+                    except asyncio.TimeoutError:
+                        continue
+            except ConnectionRefusedError:
+                state = "closed"
+            except OSError:
+                pass
+        return resp, state, (time.time() - start) * 1000

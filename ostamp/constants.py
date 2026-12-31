@@ -6,7 +6,7 @@ from __future__ import annotations
 #   CONSTANTS
 # ═══════════════════════════════════════════════════════════════
 
-VERSION               = "1.0"
+VERSION               = "2.0.0"
 TOOL_NAME             = "OStamp"
 SIGNATURE             = "Khaled.S.Haddad"
 WEBSITE               = "https://owlsec.org"

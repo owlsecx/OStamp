@@ -1,7 +1,7 @@
 
 
 from __future__ import annotations
-from .deps import Any, Dict, Enum, List, Optional, dataclass, field, re, time
+from .deps import Any, Dict, Enum, List, Optional, dataclass, field, re, time, Tuple
 from .constants import DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_CONCURRENT, DEFAULT_TCP_TIMEOUT, DEFAULT_UDP_TIMEOUT
 from .ui import C, color
 
@@ -93,18 +93,16 @@ class ServiceFingerprint:
 
         # Byte-level response match
         if response and self.response_regex:
-            try:
-                rs = response.decode("utf-8", errors="ignore")
-                rx = self.response_regex.decode("utf-8", errors="ignore")
-                if re.search(rx, rs, re.IGNORECASE | re.DOTALL):
-                    confidence += 20
-                    evidence_count += 1
-                else:
-                    confidence -= 15
-            except Exception:
-                if self.response_regex in (response or b""):
-                    confidence += 15
-                    evidence_count += 1
+            if re.search(self.response_regex, response, re.IGNORECASE | re.DOTALL):
+                confidence += 20
+                evidence_count += 1
+            else:
+                confidence -= 15
+
+        # A signature with patterns names a product: without one of them in the
+        # answer it is no match, whatever the port number is
+        if evidence_count == 0 and (self.banner_regex or self.response_regex):
+            return 0.0
 
         # TLS bonus
         if tls_info:
@@ -119,7 +117,7 @@ class ServiceFingerprint:
 
         # Port-based heuristics
         for h, bonus in self.heuristics.items():
-            if h == "default_port":
+            if h == "default_port" and port == self.port:
                 confidence += bonus
 
         # No evidence penalty
@@ -167,11 +165,15 @@ class ServiceFingerprint:
                 tls_info: Dict = None, response_time: float = None,
                 port: int = None, protocol: Protocol = None) -> Optional[MatchResult]:
         if protocol:
-            if protocol == Protocol.SSL and not self.ssl_support:
-                return None
             if protocol == Protocol.TCP and self.protocol == Protocol.SSL:
                 return None
-        if port and self.port != 0 and self.port != port:
+            if (protocol == Protocol.UDP) != (self.protocol == Protocol.UDP):
+                return None
+        usual = not port or self.port in (0, port)
+        if usual and protocol == Protocol.SSL and not self.ssl_support:
+            usual = False
+        # On any other port only the text of the banner counts
+        if not usual and not (banner and self.banner_regex and re.search(self.banner_regex, banner, re.IGNORECASE)):
             return None
 
         conf = self.calculate_confidence(banner, response, tls_info, response_time, port)
@@ -179,14 +181,11 @@ class ServiceFingerprint:
             return None
 
         version = None
-        if banner and self.version_extraction and self.banner_regex:
-            try:
-                m = re.search(self.banner_regex, banner, re.IGNORECASE)
-                if m and m.groups():
-                    version = m.group(1)
-            except Exception:
-                pass
-
+        for pattern in (self.banner_regex, self.version_extraction):
+            m = re.search(pattern, banner, re.IGNORECASE) if banner and pattern else None
+            if m and m.groups() and m.group(1):
+                version = m.group(1)
+                break
         evidence = None
         if banner:
             evidence = (banner[:120] + "…") if len(banner) > 120 else banner
@@ -210,7 +209,7 @@ class PortInfo:
     service:          Optional[str]     = None
     service_version:  Optional[str]     = None
     banner:           Optional[str]     = None
-    ssl_banner:       Optional[str]     = None
+    raw:              bytes             = b""
     tls_info:         Dict[str, Any]    = field(default_factory=dict)
     response_time:    float             = 0.0
     confidence:       float             = 0.0
@@ -237,20 +236,24 @@ class ScanTarget:
     host:       str
     ip:         str
     hostname:   Optional[str]       = None
-    ports:      Dict[int, PortInfo] = field(default_factory=dict)
+    ports:      Dict[Tuple[int, str], PortInfo] = field(default_factory=dict)
     start_time: float               = field(default_factory=time.time)
     end_time:   float               = 0.0
 
     def add_port(self, pi: PortInfo):
-        self.ports[pi.port] = pi
+        # TCP and UDP have the same numbers
+        self.ports[pi.port, "udp" if pi.protocol == Protocol.UDP else "tcp"] = pi
+
+    def in_state(self, state: str) -> List[PortInfo]:
+        return [i for _, i in sorted(self.ports.items()) if i.state == state]
 
     @property
     def open_ports(self) -> List[int]:
-        return [p for p, i in self.ports.items() if i.state == "open"]
+        return [i.port for i in self.in_state("open")]
 
     @property
     def filtered_ports(self) -> List[int]:
-        return [p for p, i in self.ports.items() if i.state == "filtered"]
+        return [i.port for i in self.in_state("filtered")]
 
     @property
     def duration(self) -> float:
@@ -271,4 +274,5 @@ class ScanConfig:
     show_banner:     bool      = True
     show_filtered:   bool      = False
     detailed:        bool      = True
+    verbose:         bool      = False
     output:          str       = ""

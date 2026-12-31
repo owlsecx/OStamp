@@ -4,7 +4,7 @@ from __future__ import annotations
 from .deps import sys
 from .constants import WEBSITE
 from .help import show_help
-from .modules import module_cidr_scan, module_export, module_full_scan, module_last_results, module_quick_scan, module_tls_scan, module_udp_scan
+from .modules import module_cidr_scan, module_compare, module_export, module_full_scan, module_last_results, module_quick_scan, module_tls_scan, module_udp_scan
 from .ui import C, _hline, banner, clear_screen, color, err, now_str, pause
 
 # ═══════════════════════════════════════════════════════════════
@@ -26,6 +26,7 @@ def main_menu():
             ("5", "CIDR Scan    ", "Full subnet sweep",                    C.BLUE),
             ("6", "Last Results ", "View last scan output in memory",      C.BLUE),
             ("7", "Export       ", "Save JSON / CSV / TXT / HTML",         C.ORANGE),
+            ("8", "Compare      ", "What changed between two scans",       C.ORANGE),
         ]
         for num, name, desc, clr in items:
             print("  " + color(f"[{num}]", clr + C.BOLD) + "  " +
@@ -49,6 +50,10 @@ def main_menu():
 
         try:
             _menu_choice(choice)
+        except KeyboardInterrupt:
+            print()
+            err("Cancelled.")
+            pause()
         except EOFError:
             print(color(f"\n\n  [✔] Goodbye — {WEBSITE}  🦉\n", C.GREEN))
             sys.exit(0)
@@ -66,6 +71,7 @@ def _menu_choice(choice):
         elif choice == "5": module_cidr_scan();    pause()
         elif choice == "6": module_last_results(); pause()
         elif choice == "7": module_export();       pause()
+        elif choice == "8": module_compare();      pause()
         else:
-            err("Invalid option. Use 0-7 or H.")
+            err("Invalid option. Use 0-8 or H.")
             pause()

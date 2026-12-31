@@ -1,7 +1,7 @@
 
 
 from __future__ import annotations
-from .deps import Any, Dict, HAS_CRYPTO, Optional, _hashes, datetime, default_backend, x509
+from .deps import Any, Dict, HAS_CRYPTO, Optional, _hashes, datetime, timezone, x509
 
 # ═══════════════════════════════════════════════════════════════
 #   TLS INTELLIGENCE
@@ -20,29 +20,28 @@ class TLSIntelligence:
         if not HAS_CRYPTO:
             return info
         try:
-            cert = x509.load_der_x509_certificate(cert_der, default_backend())
+            cert = x509.load_der_x509_certificate(cert_der)
             info["subject"]             = cert.subject.rfc4514_string()
             info["issuer"]              = cert.issuer.rfc4514_string()
-            info["not_before"]          = cert.not_valid_before.isoformat()
-            info["not_after"]           = cert.not_valid_after.isoformat()
+            # newer versions of the library have only the names with "_utc"
+            before, after = (getattr(cert, name + "_utc", None) or getattr(cert, name).replace(tzinfo=timezone.utc)
+                             for name in ("not_valid_before", "not_valid_after"))
+            info["not_before"]          = before.isoformat()
+            info["not_after"]           = after.isoformat()
+            info["days_remaining"]      = (after - datetime.now(timezone.utc)).days
             info["version"]             = cert.version.value
             info["serial"]              = str(cert.serial_number)
             info["signature_algorithm"] = cert.signature_algorithm_oid._name
             info["self_signed"]         = cert.subject == cert.issuer
             info["fingerprint"]         = cert.fingerprint(_hashes.SHA256()).hex()
             try:
-                remaining = cert.not_valid_after - datetime.utcnow()
-                info["days_remaining"] = remaining.days
-            except Exception:
-                pass
-            try:
                 san_ext = cert.extensions.get_extension_for_oid(
                     x509.ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
-                info["san"] = [str(n) for n in san_ext.value]
-            except Exception:
+                info["san"] = [str(n.value) for n in san_ext.value]
+            except x509.ExtensionNotFound:
                 pass
-        except Exception:
-            pass
+        except ValueError:
+            pass                    # not a certificate this library can read
         return info
 
     @staticmethod

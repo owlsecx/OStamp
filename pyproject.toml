@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ostamp"
-version = "1.0"
-description = "Service and application fingerprinting suite — asynchronous port scanning, protocol-aware banner grabbing, TLS intelligence with optional certificate inspection, OS fingerprinting and UDP scanning, with JSON/CSV/TXT/HTML export"
+version = "2.0.0"
+description = "Service and application fingerprinting suite — asynchronous port scanning, protocol-aware banner grabbing, TLS intelligence with optional certificate inspection, OS fingerprinting and UDP scanning, comparison of two scans, with JSON/CSV/TXT/HTML export"
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "GPL-3.0-only" }

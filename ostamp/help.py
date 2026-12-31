@@ -38,9 +38,10 @@ def show_help():
             color("[2]", C.CYAN)    + color(" Full Scan     ", C.BOLD + C.WHITE) + color("— Custom ports + all options", C.DIM),
             color("[3]", C.MAGENTA) + color(" TLS Scan      ", C.BOLD + C.WHITE) + color("— SSL/TLS intel + cert analysis", C.DIM),
             color("[4]", C.YELLOW)  + color(" UDP Scan      ", C.BOLD + C.WHITE) + color("— DNS, NTP, SNMP, SSDP", C.DIM),
-            color("[5]", C.BLUE)    + color(" Last Results  ", C.BOLD + C.WHITE) + color("— View previous scan output", C.DIM),
-            color("[6]", C.ORANGE)  + color(" Export        ", C.BOLD + C.WHITE) + color("— Save JSON / CSV / TXT / HTML", C.DIM),
-            color("[7]", C.GREEN)   + color(" CIDR Scan     ", C.BOLD + C.WHITE) + color("— Full subnet sweep", C.DIM),
+            color("[5]", C.BLUE)    + color(" CIDR Scan     ", C.BOLD + C.WHITE) + color("— Full subnet sweep", C.DIM),
+            color("[6]", C.BLUE)    + color(" Last Results  ", C.BOLD + C.WHITE) + color("— View previous scan output", C.DIM),
+            color("[7]", C.ORANGE)  + color(" Export        ", C.BOLD + C.WHITE) + color("— Save JSON / CSV / TXT / HTML", C.DIM),
+            color("[8]", C.ORANGE)  + color(" Compare       ", C.BOLD + C.WHITE) + color("— What changed between two scans", C.DIM),
         ]),
         ("DETECTED SERVICES (30+)", [
             color("Web  : ", C.CYAN)    + "Apache, Nginx, IIS, LiteSpeed, Caddy",
@@ -48,7 +49,7 @@ def show_help():
             color("DB   : ", C.CYAN)    + "MySQL, MariaDB, PostgreSQL, Redis, MongoDB, MSSQL",
             color("Mail : ", C.CYAN)    + "Postfix, Exim, Sendmail, Dovecot",
             color("Net  : ", C.CYAN)    + "DNS, NTP, SNMP, LDAP, SMB, mDNS",
-            color("Remote:", C.CYAN)    + "RDP, VNC, Telnet, X11",
+            color("Remote:", C.CYAN)    + "RDP, VNC, Telnet",
             color("Other: ", C.CYAN)    + "Docker, Kubernetes, Elasticsearch, Memcached",
         ]),
         ("CONFIDENCE LEVELS", [
@@ -62,7 +63,7 @@ def show_help():
             color(".json", C.CYAN) + "  Full structured data with TLS + CPE + matches",
             color(".csv ", C.CYAN) + "  Flat spreadsheet (host, port, service, conf…)",
             color(".txt ", C.CYAN) + "  Human-readable report",
-            color(".html", C.CYAN) + "  Interactive HTML report (standalone)",
+            color(".html", C.CYAN) + "  One self-contained page with filter",
         ]),
         ("EXPORT PATH SELECTION", [
             color("Interactive: ", C.YELLOW) + "prompted at end of every scan",

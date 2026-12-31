@@ -1,36 +1,49 @@
 from __future__ import annotations
 
-from .deps import signal, sys
-from .cli import _cli_main, run_self_test
+from .deps import atexit, signal, sys, threading
+from .cli import _cli_main
 from .constants import WEBSITE
 from .menu import main_menu
-from .ui import C, banner, color, err
 from .ui import C, color
 
 # ═══════════════════════════════════════════════════════════════
 #   ENTRY POINT
 # ═══════════════════════════════════════════════════════════════
 
-def _sigint_handler(sig, frame):
-    print(color(f"\n\n  [!] Interrupted — {WEBSITE}  🦉\n", C.YELLOW))
-    sys.exit(0)
+def single_interrupt() -> None:
+    """Make one Ctrl+C count once.
+
+    A packaged program receives it twice, and the second one would break off
+    the clean-up that the first one started."""
+    armed = True
+
+    def rearm():
+        nonlocal armed
+        armed = True
+
+    def handler(signum, frame):
+        nonlocal armed
+        if not armed:           # the second one arrives while the first is raised
+            return
+        armed = False
+        timer = threading.Timer(0.7, rearm)
+        timer.daemon = True
+        timer.start()
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, handler)
+    atexit.register(signal.signal, signal.SIGINT, signal.SIG_IGN)
+
 
 def main_guard():
-    signal.signal(signal.SIGINT, _sigint_handler)
-
+    single_interrupt()
+    argv = sys.argv[1:]
+    if argv[:1] == ["--cli"]:
+        argv = argv[1:]
     try:
-        if len(sys.argv) > 1 and sys.argv[1] in ("--self-test", "-T"):
-            banner(); sys.exit(run_self_test())
-        if len(sys.argv) > 1 and sys.argv[1] == "--cli":
-            _cli_main()
-        else:
-            main_menu()
+        if len(sys.argv) > 1:
+            sys.exit(_cli_main(argv))
+        main_menu()
     except KeyboardInterrupt:
         print(color(f"\n\n  [✔] Terminated — {WEBSITE}  🦉\n", C.YELLOW))
-    except SystemExit:
-        pass
-    except Exception as e:
-        err(f"Fatal error: {e}")
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)
+        sys.exit(130)

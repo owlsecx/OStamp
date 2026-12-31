@@ -1,7 +1,7 @@
 
 
 from __future__ import annotations
-from .deps import Any, datetime, os
+from .deps import Any, datetime, os, sys
 from .constants import SIGNATURE, VERSION, WEBSITE
 
 # ═══════════════════════════════════════════════════════════════
@@ -27,12 +27,16 @@ class C:
     def rgb(r: int, g: int, b: int) -> str:
         return f"\033[38;2;{r};{g};{b}m"
 
-_NO_COLOR = False
+_NO_COLOR = bool(os.environ.get("NO_COLOR")) or not sys.stdout.isatty()
 
 def color(text: Any, *styles: str) -> str:
     if _NO_COLOR:
         return str(text)
     return "".join(styles) + str(text) + C.RESET
+
+def set_no_color() -> None:
+    global _NO_COLOR
+    _NO_COLOR = True
 
 def cprint(text: str, *styles: str):
     print(color(text, *styles))
@@ -78,6 +82,10 @@ def clear_screen():
 def pause():
     input(color("\n  [↩] Press Enter to continue...", C.YELLOW))
 
+def clean(text: str) -> str:
+    """Text of a scanned host without control characters."""
+    return "".join(c if c.isprintable() or c in "\r\n\t" else "." for c in text)
+
 def _prompt(label: str, default: str = "") -> str:
     hint = f" [{color(default, C.GRAY)}]" if default else ""
     val  = input(color("  [»] ", C.YELLOW) +
@@ -86,8 +94,10 @@ def _prompt(label: str, default: str = "") -> str:
 
 def _prompt_int(label: str, default: int) -> int:
     raw = _prompt(label, str(default))
-    try:    return max(1, int(raw))
-    except: return default
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return default
 
 def _prompt_bool(label: str, default: bool = False) -> bool:
     d   = "Y/n" if default else "y/N"

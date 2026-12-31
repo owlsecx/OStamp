@@ -3,7 +3,9 @@
 from __future__ import annotations
 from .deps import HAS_CRYPTO
 from .constants import DEFAULT_MAX_CONCURRENT, TOP_PORTS
-from .engine import AsyncServiceDetector, _LAST_CFG, _LAST_RESULTS
+from . import engine
+from .compare import compare_scans, load_scan, print_changes, save_changes
+from .engine import AsyncServiceDetector
 from .helpers import _ask_output, _ask_targets, _run_scan, expand_targets, parse_ports
 from .models import ScanConfig
 from .ui import C, _prompt, _prompt_bool, _prompt_int, banner, clear_screen, color, err, nfo, print_header, section, warn
@@ -41,7 +43,7 @@ def module_full_scan():
 
     raw_ports = _prompt("Ports", "1-1024")
     try:    ports = parse_ports(raw_ports)
-    except Exception as e: err(str(e)); return
+    except ValueError as e: err(str(e)); return
 
     concurrent  = _prompt_int("Concurrent tasks", DEFAULT_MAX_CONCURRENT)
     tcp_to      = _prompt_int("TCP timeout (s)", 3)
@@ -79,7 +81,7 @@ def module_tls_scan():
 
     raw_ports = _prompt("Ports", "443,8443,993,995,465,636,8444")
     try:    ports = parse_ports(raw_ports)
-    except Exception as e: err(str(e)); return
+    except ValueError as e: err(str(e)); return
 
     cfg = ScanConfig(
         targets=targets, ports=ports,
@@ -100,7 +102,7 @@ def module_udp_scan():
 
     raw_ports = _prompt("UDP ports", "53,123,161,1900,5353")
     try:    ports = parse_ports(raw_ports)
-    except Exception as e: err(str(e)); return
+    except ValueError as e: err(str(e)); return
 
     udp_to = _prompt_int("UDP timeout (s)", 3)
 
@@ -124,7 +126,7 @@ def module_cidr_scan():
     nfo(f"Total hosts: {len(targets)}")
     raw_ports = _prompt("Ports", "22,80,443,3306,5432,6379")
     try:    ports = parse_ports(raw_ports)
-    except Exception as e: err(str(e)); return
+    except ValueError as e: err(str(e)); return
 
     concurrent = _prompt_int("Concurrent tasks", 200)
     ssl_enable = _prompt_bool("Enable TLS detection", False)
@@ -146,27 +148,27 @@ def module_cidr_scan():
 def module_last_results():
     clear_screen(); banner()
     print_header("Last Scan Results")
-    if not _LAST_RESULTS:
+    if not engine._LAST_RESULTS:
         warn("No scan results in memory yet.")
         return
     print()
-    total_open = sum(len(t.open_ports) for t in _LAST_RESULTS)
-    nfo(f"Showing results for {len(_LAST_RESULTS)} target(s), "
+    total_open = sum(len(t.open_ports) for t in engine._LAST_RESULTS)
+    nfo(f"Showing results for {len(engine._LAST_RESULTS)} target(s), "
         f"{total_open} open port(s)")
     print()
-    for t in _LAST_RESULTS:
+    for t in engine._LAST_RESULTS:
         section(f"{t.host} ({t.ip})")
-        open_ps = [(p, i) for p, i in sorted(t.ports.items()) if i.state == "open"]
+        open_ps = t.in_state("open")
         if not open_ps:
             nfo("No open ports found.")
             continue
-        for port, pi in open_ps:
+        for pi in open_ps:
             svc  = pi.service or "Unknown"
             ver  = f" {pi.service_version}" if pi.service_version else ""
             conf = color(f"  {pi.confidence:.0f}%", C.DIM) if pi.confidence else ""
             clvl = pi.confidence_level.color_str() if pi.confidence else ""
             print("  " + color("│", C.YELLOW) + "  " +
-                  color(f"{port}/{pi.protocol.value.upper()}  ", C.CYAN) +
+                  color(f"{pi.port}/{pi.protocol.value.upper()}  ", C.CYAN) +
                   color(svc + ver, C.WHITE) + conf + "  " + clvl)
             if pi.tls_info and pi.tls_info.get("subject"):
                 subj = pi.tls_info["subject"][:55]
@@ -174,7 +176,7 @@ def module_last_results():
                 d_str = color(f"  ({days} days)", C.RED if (days or 0) < 30 else C.DIM)
                 print("  " + color("│", C.YELLOW) + "    " +
                       color("TLS: " + subj, C.MAGENTA) + d_str)
-            if pi.banner and _LAST_CFG and _LAST_CFG.show_banner:
+            if pi.banner and engine._LAST_CFG and engine._LAST_CFG.show_banner:
                 b = pi.banner.replace("\n", " ").replace("\r", "")[:60]
                 print("  " + color("│", C.YELLOW) + "    " +
                       color("Banner: " + b, C.DIM))
@@ -182,21 +184,40 @@ def module_last_results():
 def module_export():
     clear_screen(); banner()
     print_header("Export Last Results")
-    if not _LAST_RESULTS:
+    if not engine._LAST_RESULTS:
         warn("No results to export. Run a scan first.")
         return
     print()
-    total_open = sum(len(t.open_ports) for t in _LAST_RESULTS)
-    nfo(f"{len(_LAST_RESULTS)} target(s), {total_open} open port(s) in memory")
+    total_open = sum(len(t.open_ports) for t in engine._LAST_RESULTS)
+    nfo(f"{len(engine._LAST_RESULTS)} target(s), {total_open} open port(s) in memory")
     output = _ask_output()
     if not output:
         warn("Export cancelled.")
         return
-    cfg = _LAST_CFG or ScanConfig()
+    cfg = engine._LAST_CFG or ScanConfig()
     detector = AsyncServiceDetector(cfg)
+    detector.stats["ports_open"] = total_open
+    detector.stats["services_identified"] = sum(pi.confidence > 10 for t in engine._LAST_RESULTS for pi in t.ports.values())
     detector.stats["tls_certs"] = sum(
-        1 for t in _LAST_RESULTS
+        1 for t in engine._LAST_RESULTS
         for pi in t.ports.values()
         if pi.tls_info and pi.tls_info.get("fingerprint")
     )
-    detector._save(_LAST_RESULTS, output)
+    detector._save(engine._LAST_RESULTS, output)
+
+
+def module_compare():
+    clear_screen(); banner()
+    print_header("Compare Two Scans")
+    print()
+    nfo("Both files are JSON reports saved by OStamp.")
+    old, new = (_prompt(f"{name} scan").strip("'\"") for name in ("Older", "Newer"))
+    try:
+        rows = compare_scans(load_scan(old), load_scan(new))
+    except ValueError as e:
+        err(str(e)); return
+    print_changes(rows)
+    if rows:
+        output = _ask_output()
+        if output:
+            save_changes(rows, output)

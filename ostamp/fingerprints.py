@@ -73,8 +73,7 @@ class FingerprintDatabase:
                 cpe="cpe:/a:dropbear:dropbear", base_confidence=85,
                 heuristics={"default_port": 5}, tags=["ssh", "remote", "embedded"]),
             ServiceFingerprint("Cowrie Honeypot", T, 22,
-                banner_regex=r"SSH-\d+\.\d+-(?:OpenSSH_6\.0|libssh)",
-                response_regex=b"SSH-2.0-OpenSSH_6",
+                banner_regex=r"SSH-2\.0-OpenSSH_6\.0p1 Debian-4\+deb7u2",
                 base_confidence=60, tags=["ssh", "honeypot"]),
 
             # ── FTP ───────────────────────────────────────────
@@ -99,38 +98,38 @@ class FingerprintDatabase:
             # ── Databases ─────────────────────────────────────
             ServiceFingerprint("MySQL", T, 3306,
                 banner_regex=r"(\d+\.\d+(?:\.\d+)?)-MySQL",
-                response_regex=b"mysql",
-                version_extraction=r"(\d+\.\d+(?:\.\d+)?)-MySQL",
+                response_regex=rb"\A.{3}\x00\x0a\d+\.\d+\.\d+(?![^\x00]*MariaDB)[^\x00]*\x00",
+                version_extraction=r"(\d+\.\d+\.\d+)",
                 cpe="cpe:/a:mysql:mysql", base_confidence=90,
                 heuristics={"default_port": 10}, tags=["database", "sql"]),
             ServiceFingerprint("MariaDB", T, 3306,
                 banner_regex=r"(\d+\.\d+(?:\.\d+)?)-MariaDB",
-                response_regex=b"MariaDB",
+                response_regex=rb"MariaDB",
                 version_extraction=r"(\d+\.\d+(?:\.\d+)?)-MariaDB",
                 cpe="cpe:/a:mariadb:mariadb", base_confidence=90,
                 heuristics={"default_port": 10}, tags=["database", "sql"]),
             ServiceFingerprint("PostgreSQL", T, 5432,
                 banner_regex=r"PostgreSQL",
-                response_regex=b"PostgreSQL",
+                response_regex=rb"PostgreSQL|\A[SN]\Z",      # answer to an SSL request
                 cpe="cpe:/a:postgresql:postgresql", base_confidence=80,
                 heuristics={"default_port": 10}, tags=["database", "sql"]),
             ServiceFingerprint("Redis", T, 6379,
                 banner_regex=r"redis_version[:\s]+(\d+\.\d+(?:\.\d+)?)",
-                response_regex=b"redis_version",
+                response_regex=rb"redis_version|\A-NOAUTH|\A-DENIED Redis",
                 version_extraction=r"redis_version[:\s]+(\d+\.\d+(?:\.\d+)?)",
                 cpe="cpe:/a:redis:redis", base_confidence=85,
                 heuristics={"default_port": 10}, tags=["database", "cache", "key-value"]),
             ServiceFingerprint("MongoDB", T, 27017,
                 banner_regex=r"MongoDB\s+(\d+\.\d+(?:\.\d+)?)",
-                response_regex=b"ismaster",
+                response_regex=rb"ismaster|isWritablePrimary",
                 cpe="cpe:/a:mongodb:mongodb", base_confidence=85,
                 heuristics={"default_port": 10}, tags=["database", "nosql"]),
             ServiceFingerprint("Microsoft SQL Server", T, 1433,
                 banner_regex=r"Microsoft SQL Server",
-                response_regex=b"MSSQL",
+                response_regex=rb"\A\x04\x01..\x00\x00.\x00\x00",     # TDS answer to the pre-login
                 cpe="cpe:/a:microsoft:sql_server", base_confidence=85,
-                os_hint="Windows", heuristics={"default_port": 10},
-                tags=["database", "sql", "windows"]),
+                heuristics={"default_port": 10},
+                tags=["database", "sql"]),
             ServiceFingerprint("Memcached", T, 11211,
                 banner_regex=r"VERSION\s+(\d+\.\d+(?:\.\d+)?)",
                 response_regex=b"STAT version",
@@ -183,26 +182,24 @@ class FingerprintDatabase:
                 base_confidence=65, heuristics={"default_port": 10},
                 tags=["network", "mdns"]),
             ServiceFingerprint("LDAP", T, 389,
-                response_regex=b"\x30",
-                cpe="cpe:/a:openldap:openldap", base_confidence=75,
+                response_regex=rb"\A\x30.{1,5}\x02\x01\x01\x61",       # bind response
+                base_confidence=75,
                 heuristics={"default_port": 10}, tags=["directory", "ldap"]),
             ServiceFingerprint("LDAPS", S, 636,
-                ssl_support=True,
-                cpe="cpe:/a:openldap:openldap", base_confidence=75,
+                response_regex=rb"\A\x30.{1,5}\x02\x01\x01\x61", ssl_support=True,
+                base_confidence=75,
                 heuristics={"default_port": 10}, tags=["directory", "ldap", "ssl"]),
             ServiceFingerprint("SMB/CIFS", T, 445,
-                response_regex=b"\xff\x53\x4d\x42",
-                cpe="cpe:/a:microsoft:smb", base_confidence=85, os_hint="Windows",
-                heuristics={"default_port": 15}, tags=["network", "smb", "windows"]),
+                response_regex=rb"\A.{4}[\xfe\xff]SMB", base_confidence=85,
+                heuristics={"default_port": 15}, tags=["network", "smb"]),
             ServiceFingerprint("Telnet", T, 23,
                 banner_regex=r"telnet|login:",
-                response_regex=b"\xff\xfb",
-                cpe="cpe:/a:mit:kerberos_5", base_confidence=70,
+                response_regex=rb"\A\xff[\xfb-\xfe]", base_confidence=70,
                 heuristics={"default_port": 10}, tags=["remote", "telnet"]),
 
             # ── Remote Desktop ────────────────────────────────
             ServiceFingerprint("Microsoft RDP", T, 3389,
-                response_regex=b"\x03\x00\x00",
+                response_regex=rb"\A\x03\x00\x00..\xd0",
                 cpe="cpe:/a:microsoft:rdp", base_confidence=80, os_hint="Windows",
                 heuristics={"default_port": 15}, tags=["remote", "rdp", "windows"]),
             ServiceFingerprint("VNC", T, 5900,
@@ -233,16 +230,8 @@ class FingerprintDatabase:
         ]
 
     def for_port(self, port: int, proto: Protocol) -> List[ServiceFingerprint]:
-        out = []
-        for fp in self.fingerprints:
-            if fp.port != 0 and fp.port != port:
-                continue
-            if proto == Protocol.SSL:
-                if fp.ssl_support:
-                    out.append(fp)
-            elif fp.protocol == proto:
-                out.append(fp)
-        return out
+        """Signatures to try, the ones made for this port and protocol first."""
+        return sorted(self.fingerprints, key=lambda fp: (fp.port != port, (fp.protocol == Protocol.SSL) != (proto == Protocol.SSL)))
 
     def all(self) -> List[ServiceFingerprint]:
         return self.fingerprints

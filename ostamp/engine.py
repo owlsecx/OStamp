@@ -1,14 +1,15 @@
-
-
 from __future__ import annotations
-from .deps import Any, Dict, List, Optional, Tuple, asyncio, csv, datetime, ipaddress, json, socket, ssl, time
+
+from .deps import Any, Dict, List, Optional, asyncio, datetime, ipaddress, itertools, json, re, socket, ssl, time
 from .constants import SIGNATURE, TOOL_NAME, VERSION, WEBSITE
 from .fingerprints import FingerprintDatabase
-from .models import PortInfo, Protocol, ScanConfig, ScanTarget
-from .probes import _TCP_PROBES, _UDP_PROBES
+from .models import MatchResult, PortInfo, Protocol, ScanConfig, ScanTarget
+from .probes import _HTTP, _TCP_PROBES, _UDP_PROBES
+from .report import save_text, scan_to_csv, scan_to_html, scan_to_txt
 from .tls import TLSIntelligence
 from .udp import RealUDPHandler
-from .ui import C, _hline, color, err, now_str, ok, print_header, row, section, warn
+from .waiting import within
+from .ui import C, _hline, clean, color, err, now_str, ok, print_header, row, section, warn
 
 # ═══════════════════════════════════════════════════════════════
 #   ASYNC SCAN ENGINE
@@ -17,12 +18,25 @@ from .ui import C, _hline, color, err, now_str, ok, print_header, row, section, 
 _LAST_RESULTS: List[ScanTarget] = []
 _LAST_CFG:     Optional[ScanConfig] = None
 
+# operating systems that banners name
+_OS_NAMES = (("Ubuntu", "Ubuntu"), ("Raspbian", "Raspbian"), ("Debian", "Debian"), (r"Red ?Hat|RHEL", "Red Hat"),
+             ("CentOS", "CentOS"), ("Fedora", "Fedora"), ("Alpine", "Alpine"), ("FreeBSD", "FreeBSD"),
+             (r"Win32|Win64|Windows|Microsoft-", "Windows"))
+
+
+def os_from_banner(text: str) -> Optional[str]:
+    """Operating system that a service names itself, or None."""
+    for pattern, name in _OS_NAMES:
+        if re.search(rf"\b(?:{pattern})", text, re.IGNORECASE):
+            return name
+    return None
+
+
 class AsyncServiceDetector:
     def __init__(self, cfg: ScanConfig):
         self.cfg       = cfg
         self.db        = FingerprintDatabase()
         self.udp       = RealUDPHandler(timeout=cfg.udp_timeout)
-        self.semaphore = asyncio.Semaphore(cfg.max_concurrent)
         self.stats     = {
             "ports_scanned":       0,
             "ports_open":          0,
@@ -33,181 +47,205 @@ class AsyncServiceDetector:
 
     # ── Resolution ────────────────────────────────────────────
     async def _resolve(self, host: str) -> str:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         try:
             ipaddress.ip_address(host)
             return host
         except ValueError:
-            info = await loop.getaddrinfo(host, None, socket.AF_INET)
+            info = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            info.sort(key=lambda x: x[0] != socket.AF_INET)         # IPv4 first
             return info[0][4][0]
 
     async def _rdns(self, ip: str) -> str:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         try:
-            name, *_ = await loop.getnameinfo((ip, 0), socket.NI_NAMEREQD)
-            return name
-        except Exception:
+            name, _ = await within(5, loop.getnameinfo((ip, 0), socket.NI_NAMEREQD))
+            return clean(name)
+        except (OSError, asyncio.TimeoutError):
             return ip
 
-    # ── Banner grab ───────────────────────────────────────────
-    async def _grab_tcp(self, ip: str, port: int) -> Optional[Tuple[str, float]]:
-        try:
-            start = time.time()
-            r, w  = await asyncio.wait_for(
-                asyncio.open_connection(ip, port),
-                timeout=self.cfg.connect_timeout)
-            if self.cfg.send_probe:
-                probe = _TCP_PROBES.get(port)
-                if probe:
-                    w.write(probe)
-                    await w.drain()
-            try:
-                data = await asyncio.wait_for(r.read(4096), timeout=self.cfg.timeout)
-            except asyncio.TimeoutError:
-                data = b""
-            w.close()
-            try: await w.wait_closed()
-            except Exception: pass
-            if data:
-                return data.decode("utf-8", errors="ignore").strip(), \
-                       (time.time() - start) * 1000
-        except Exception:
-            pass
-        return None
+    # ── Connections ───────────────────────────────────────────
 
-    async def _grab_ssl(self, ip: str, port: int) -> Optional[Tuple[str, Dict, float]]:
-        try:
-            start = time.time()
-            ctx   = ssl.create_default_context()
+    async def _connect(self, target: ScanTarget, port: int, tls: bool = False):
+        """(reader, writer, state); the state is open, closed or filtered."""
+        extra: Dict[str, Any] = {}
+        if tls:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             ctx.check_hostname = False
             ctx.verify_mode    = ssl.CERT_NONE
-            r, w = await asyncio.wait_for(
-                asyncio.open_connection(ip, port, ssl=ctx, server_hostname=ip),
-                timeout=self.cfg.connect_timeout)
-            tls_info: Dict[str, Any] = {}
-            sobj = w.get_extra_info("ssl_object")
-            if sobj:
-                cert = sobj.getpeercert(binary_form=True)
-                if cert:
-                    tls_info = TLSIntelligence.analyze_certificate(cert)
-                    self.stats["tls_certs"] += 1
-            if self.cfg.send_probe:
-                probe = _TCP_PROBES.get(port)
-                if probe:
-                    w.write(probe)
-                    await w.drain()
-            try:
-                data = await asyncio.wait_for(r.read(4096), timeout=self.cfg.timeout)
-            except asyncio.TimeoutError:
-                data = b""
-            w.close()
-            try: await w.wait_closed()
-            except Exception: pass
-            if data:
-                return data.decode("utf-8", errors="ignore").strip(), tls_info, \
-                       (time.time() - start) * 1000
-            elif tls_info:
-                return "", tls_info, (time.time() - start) * 1000
-        except Exception:
+            try:                                    # look at old servers too
+                ctx.minimum_version = ssl.TLSVersion.TLSv1
+                ctx.set_ciphers("ALL:@SECLEVEL=0")
+            except (ssl.SSLError, ValueError):
+                pass
+            extra = {"ssl": ctx, "server_hostname": target.host}
+        try:
+            r, w = await within(self.cfg.connect_timeout, asyncio.open_connection(target.ip, port, **extra))
+            return r, w, "open"
+        except ConnectionRefusedError:
+            return None, None, "closed"
+        except (OSError, ValueError, asyncio.TimeoutError):
+            return None, None, "filtered"
+
+    async def _read(self, reader) -> bytes:
+        try:
+            return await within(self.cfg.timeout, reader.read(4096))
+        except (OSError, asyncio.TimeoutError):
+            return b""
+
+    async def _close(self, writer) -> None:
+        writer.close()
+        try:
+            await within(1, writer.wait_closed())
+        except (OSError, asyncio.TimeoutError):
             pass
-        return None
+
+    async def _talk(self, target: ScanTarget, port: int, reader, writer) -> bytes:
+        """What the service says: to the probe of its port, else by itself or
+        to an HTTP request."""
+        name = target.host.encode("idna") if not target.host.replace(".", "").isdigit() and ":" not in target.host \
+            else target.ip.encode()
+        http = _HTTP.replace(b"localhost", name)
+        probe = _TCP_PROBES.get(port, b"").replace(_HTTP, http)
+        data = b""
+        try:
+            if self.cfg.send_probe and probe:
+                writer.write(probe)
+                await writer.drain()
+            data = await self._read(reader)
+            if not data and self.cfg.send_probe and not probe:
+                writer.write(http)
+                await writer.drain()
+                data = await self._read(reader)
+        except (OSError, UnicodeError):
+            pass
+        await self._close(writer)
+        return data
 
     # ── Fingerprint matching ──────────────────────────────────
-    async def _match(self, pi: PortInfo):
+
+    def _match(self, pi: PortInfo) -> None:
         for fp in self.db.for_port(pi.port, pi.protocol):
-            m = fp.matches(
+            found = fp.matches(
                 banner=pi.banner,
-                response=pi.banner.encode() if pi.banner else None,
+                response=pi.raw or None,
                 tls_info=pi.tls_info or None,
                 response_time=pi.response_time / 1000,
                 port=pi.port,
                 protocol=pi.protocol)
-            if m:
-                pi.matches.append(m)
-        if pi.matches:
-            pi.update_from_matches()
-            self.stats["services_identified"] += 1
+            if found:
+                pi.matches.append(found)
+        if not pi.matches:
+            general = self._general_match(pi)
+            if general:
+                pi.matches.append(general)
+        pi.update_from_matches()
+        pi.os_hint = os_from_banner(pi.banner or "") or pi.os_hint
+
+    def _general_match(self, pi: PortInfo) -> Optional[MatchResult]:
+        """No signature fits: the protocol the service speaks, else the usual
+        service of the port number as a guess."""
+        text = pi.banner or ""
+        if re.match(r"HTTP/\d", text):
+            server = re.search(r"(?im)^Server:[ \t]*(\S[^\r\n]*)", text)
+            return MatchResult("HTTP server", 60.0, server.group(1).strip()[:60] if server else None, match_type="protocol")
+        m = re.match(r"SSH-[\d.]+-(\S+)", text)
+        if m:
+            return MatchResult("SSH server", 60.0, m.group(1)[:60], match_type="protocol")
+        try:
+            name = socket.getservbyport(pi.port, "udp" if pi.protocol == Protocol.UDP else "tcp")
+        except OSError:
+            return None
+        return MatchResult(f"{name}?", 10.0, match_type="port number")
 
     # ── Trigger probes ────────────────────────────────────────
-    async def _triggers(self, ip: str, port: int, pi: PortInfo):
-        extras = [b"GET / HTTP/1.0\r\n\r\n", b"\r\n", b"HELP\r\n", b"INFO\r\n"]
-        table  = [_TCP_PROBES[port]] if port in _TCP_PROBES else []
-        for trigger in (table + extras)[:4]:
+
+    async def _triggers(self, target: ScanTarget, pi: PortInfo) -> None:
+        """Other requests for a service that is not identified yet."""
+        for trigger in (b"GET / HTTP/1.0\r\n\r\n", b"\r\n", b"HELP\r\n", b"INFO\r\n"):
+            r, w, _ = await self._connect(target, pi.port)
+            if not w:
+                return
             try:
-                r, w = await asyncio.wait_for(
-                    asyncio.open_connection(ip, port),
-                    timeout=self.cfg.connect_timeout)
                 w.write(trigger)
                 await w.drain()
-                resp = await asyncio.wait_for(r.read(4096), timeout=self.cfg.timeout)
-                w.close()
-                try: await w.wait_closed()
-                except Exception: pass
-                if resp:
-                    for fp in self.db.for_port(port, Protocol.TCP):
-                        m = fp.matches(response=resp, port=port,
-                                       response_time=pi.response_time / 1000)
-                        if m:
-                            pi.matches.append(m)
-                    if pi.matches:
-                        pi.update_from_matches()
-                        break
-            except Exception:
+            except OSError:
                 continue
+            data = await self._read(r)
+            await self._close(w)
+            if not data:
+                continue
+            other = PortInfo(port=pi.port, protocol=pi.protocol, raw=data, response_time=pi.response_time,
+                             banner=clean(data.decode("utf-8", errors="replace")).strip())
+            self._match(other)
+            if other.confidence > pi.confidence:
+                pi.banner, pi.raw, pi.matches = other.banner, data, other.matches
+                pi.update_from_matches()
+                pi.os_hint = other.os_hint
+            if pi.confidence >= 60:
+                return
 
     # ── Port scanners ─────────────────────────────────────────
-    async def _scan_tcp(self, target: ScanTarget, port: int):
-        pi     = PortInfo(port=port, protocol=Protocol.TCP)
-        result = await self._grab_tcp(target.ip, port)
-        if result:
-            pi.banner, pi.response_time = result
-            pi.state = "open"
-            self.stats["ports_open"] += 1
-            await self._match(pi)
-            if pi.confidence < 60:
-                await self._triggers(target.ip, port, pi)
-            target.add_port(pi)
-            self._print_port(target, pi)
-        elif self.cfg.show_filtered:
-            pi.state = "filtered"
-            target.add_port(pi)
-            self._print_port(target, pi)
 
-    async def _scan_ssl(self, target: ScanTarget, port: int):
-        pi     = PortInfo(port=port, protocol=Protocol.SSL)
-        result = await self._grab_ssl(target.ip, port)
-        if result:
-            pi.banner, pi.tls_info, pi.response_time = result
-            pi.state = "open"
+    def _finish(self, target: ScanTarget, pi: PortInfo) -> None:
+        if pi.state == "open":
             self.stats["ports_open"] += 1
-            await self._match(pi)
-            target.add_port(pi)
-            self._print_port(target, pi)
+            self.stats["services_identified"] += pi.confidence > 10
+        elif pi.state != "filtered" or not self.cfg.show_filtered:
+            return
+        target.add_port(pi)
+        self._print_port(target, pi)
 
-    async def _scan_udp(self, target: ScanTarget, port: int):
-        pi    = PortInfo(port=port, protocol=Protocol.UDP)
-        probe = _UDP_PROBES.get(port, b"\x00")
-        resp, rt = await self.udp.probe(target.ip, port, probe)
-        if resp:
-            try:    pi.banner = resp.decode("utf-8", errors="ignore").strip()
-            except: pi.banner = resp.hex()
-            pi.response_time = rt
-            pi.state = "open"
-            self.stats["ports_open"] += 1
-            await self._match(pi)
-            target.add_port(pi)
-            self._print_port(target, pi)
-        elif self.cfg.show_filtered:
-            pi.state = "filtered"
-            target.add_port(pi)
+    def _set_answer(self, pi: PortInfo, data: bytes, start: float) -> None:
+        pi.raw           = data
+        pi.banner        = clean(data.decode("utf-8", errors="replace")).strip()
+        pi.response_time = (time.time() - start) * 1000
 
-    async def _scan_port_task(self, target: ScanTarget, port: int):
-        async with self.semaphore:
+    async def _scan_tcp(self, target: ScanTarget, port: int) -> None:
+        start   = time.time()
+        r, w, state = await self._connect(target, port)
+        pi      = PortInfo(port=port, protocol=Protocol.TCP, state=state)
+        if state != "open":
+            self._finish(target, pi)
+            return
+        pi.response_time = (time.time() - start) * 1000
+        if self.cfg.ssl_detect:
+            await self._close(w)
+            start    = time.time()
+            r, w, _  = await self._connect(target, port, tls=True)
+            if w:
+                pi.protocol = Protocol.SSL
+                sobj = w.get_extra_info("ssl_object")
+                cert = sobj.getpeercert(binary_form=True)
+                if cert:
+                    pi.tls_info = TLSIntelligence.analyze_certificate(cert)
+                    self.stats["tls_certs"] += 1
+                pi.tls_info["tls_version"] = sobj.version()
+            else:
+                r, w, _ = await self._connect(target, port)
+        data = await self._talk(target, port, r, w) if w else b""
+        if data:
+            self._set_answer(pi, data, start)
+        self._match(pi)
+        if pi.confidence < 60 and self.cfg.send_probe and pi.protocol == Protocol.TCP:
+            await self._triggers(target, pi)
+        self._finish(target, pi)
+
+    async def _scan_udp(self, target: ScanTarget, port: int) -> None:
+        start = time.time()
+        resp, state, _ = await self.udp.probe(target.ip, port, _UDP_PROBES.get(port, b"\x00"))
+        pi = PortInfo(port=port, protocol=Protocol.UDP, state=state)
+        if state == "open":
+            self._set_answer(pi, resp or b"", start)
+            self._match(pi)
+        self._finish(target, pi)
+
+    async def _worker(self, jobs) -> None:
+        """Takes the next port until none is left."""
+        for target, port in jobs:
             self.stats["ports_scanned"] += 1
             if "tcp" in self.cfg.protocols:
                 await self._scan_tcp(target, port)
-            if "ssl" in self.cfg.protocols and self.cfg.ssl_detect:
-                await self._scan_ssl(target, port)
             if "udp" in self.cfg.protocols:
                 await self._scan_udp(target, port)
 
@@ -215,30 +253,22 @@ class AsyncServiceDetector:
     async def scan(self) -> List[ScanTarget]:
         global _LAST_RESULTS, _LAST_CFG
         targets: List[ScanTarget] = []
-        for host in self.cfg.targets:
+        for host in dict.fromkeys(self.cfg.targets):
             try:
-                ip = await self._resolve(host)
-                t  = ScanTarget(host=host, ip=ip)
-                try:
-                    t.hostname = await self._rdns(ip)
-                except Exception:
-                    pass
-                targets.append(t)
-            except Exception as e:
+                targets.append(ScanTarget(host=host, ip=await self._resolve(host)))
+            except (OSError, UnicodeError) as e:
                 err(f"Cannot resolve {host}: {e}")
-
         if not targets:
             return []
 
         self._print_scan_header(targets)
 
-        tasks = []
-        for t in targets:
-            for p in self.cfg.ports:
-                tasks.append(self._scan_port_task(t, p))
-
-        await asyncio.gather(*tasks, return_exceptions=True)
-
+        jobs  = itertools.product(targets, self.cfg.ports)
+        count = min(self.cfg.max_concurrent, len(targets) * len(self.cfg.ports))
+        await asyncio.gather(*(self._worker(jobs) for _ in range(count)))
+        found = [t for t in targets if t.open_ports]
+        for t, name in zip(found, await asyncio.gather(*(self._rdns(t.ip) for t in found))):
+            t.hostname = name
         for t in targets:
             t.end_time = time.time()
 
@@ -285,12 +315,12 @@ class AsyncServiceDetector:
         svc      = pi.service or "Unknown"
         if pi.service_version:
             svc += f" {pi.service_version}"
-        conf_str = color(f"({pi.confidence:.0f}%)", C.DIM) if pi.confidence else ""
+        conf_str = f"({pi.confidence:.0f}%)" if pi.confidence else ""
         rt_str   = color(f"{pi.response_time:7.1f}ms", C.DIM)
 
         banner_preview = ""
         if pi.banner and self.cfg.show_banner:
-            b = pi.banner.replace("\n", " ").replace("\r", "")[:48]
+            b = re.sub(r"\s+", " ", pi.banner)[:48]
             if len(pi.banner) > 48:
                 b += "…"
             banner_preview = color(f"  [{b}]", C.DIM)
@@ -309,7 +339,7 @@ class AsyncServiceDetector:
               color(f"{target.ip}:{pi.port}", C.WHITE + C.BOLD) +
               color(f"/{pi.protocol.value.upper()}", C.DIM) +
               "  " + color(svc.ljust(30), C.CYAN) +
-              conf_str.ljust(8) + "  " + rt_str +
+              color(conf_str.ljust(8), C.DIM) + "  " + rt_str +
               os_hint + tls_hint + banner_preview)
 
     def _print_summary(self, targets: List[ScanTarget]):
@@ -329,202 +359,79 @@ class AsyncServiceDetector:
 
         if self.cfg.detailed:
             for t in targets:
-                open_ports = [(p, i) for p, i in sorted(t.ports.items())
-                              if i.state == "open"]
+                open_ports = t.in_state("open")
                 if not open_ports:
                     continue
                 section(f"{t.host} ({t.ip})")
-                for port, pi in open_ports:
+                for pi in open_ports:
                     svc  = pi.service or "Unknown"
                     ver  = f" {pi.service_version}" if pi.service_version else ""
                     conf = color(f"  {pi.confidence:.0f}%", C.DIM) if pi.confidence else ""
                     clvl = pi.confidence_level.color_str() if pi.confidence else ""
                     print("  " + color("│", C.YELLOW) + "  " +
-                          color(f"{port}/{pi.protocol.value.upper()}  ", C.CYAN) +
+                          color(f"{pi.port}/{pi.protocol.value.upper()}  ", C.CYAN) +
                           color(svc + ver, C.WHITE) + conf + "  " + clvl)
+                    if self.cfg.verbose:
+                        self._print_details(pi)
         print()
         ok(f"Scan complete at {now_str()} — {WEBSITE}  🦉")
 
-    # ── Export ────────────────────────────────────────────────
-    def _save(self, targets: List[ScanTarget], output: str = ""):
-        path = output or self.cfg.output
-        if not path:
-            return
-        try:
-            if path.endswith(".json"):
-                self._save_json(targets, path)
-            elif path.endswith(".csv"):
-                self._save_csv(targets, path)
-            elif path.endswith(".html"):
-                self._save_html(targets, path)
-            else:
-                self._save_txt(targets, path)
-            ok(f"Results saved → {color(path, C.CYAN)}")
-        except Exception as e:
-            err(f"Failed to save results: {e}")
+    def _print_details(self, pi: PortInfo) -> None:
+        """Certificate and evidence of one port (--verbose)."""
+        tls = pi.tls_info
+        lines = [("TLS", tls.get("tls_version")), ("Subject", tls.get("subject")), ("Issuer", tls.get("issuer")),
+                 ("Names", ", ".join(tls.get("san") or [])), ("Valid until", tls.get("not_after")),
+                 ("SHA-256", tls.get("fingerprint")), ("Banner", re.sub(r"\s+", " ", pi.banner or "")[:200])]
+        for label, value in lines:
+            if value:
+                print("  " + color("│", C.YELLOW) + f"      {label}: " + color(clean(str(value)), C.DIM))
 
-    def _save_json(self, targets: List[ScanTarget], path: str):
-        data = {
+    # ── Export ────────────────────────────────────────────────
+    def _save(self, targets: List[ScanTarget], output: str = "") -> bool:
+        path = output or self.cfg.output
+        doc  = self.to_dict(targets)
+        writer = {".csv": scan_to_csv, ".html": scan_to_html,
+                  ".json": lambda d: json.dumps(d, indent=2, ensure_ascii=False) + "\n"}
+        kind = path.lower()[path.rfind("."):]
+        return save_text(path, writer.get(kind, scan_to_txt)(doc))
+
+    def to_dict(self, targets: List[ScanTarget]) -> Dict[str, Any]:
+        """The scan as it is written to a JSON file; every report is made of it."""
+        return {
             "tool": TOOL_NAME, "version": VERSION,
             "author": SIGNATURE, "website": WEBSITE,
             "scan_info": {
-                "timestamp": datetime.now().isoformat(),
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
                 "targets_count": len(targets),
                 "protocols": self.cfg.protocols,
                 "tcp_timeout": self.cfg.timeout,
                 "udp_timeout": self.cfg.udp_timeout,
+                "ports": self.cfg.ports,
             },
             "stats": self.stats,
-            "targets": [],
-        }
-        for t in targets:
-            td = {
+            "targets": [{
                 "host": t.host, "ip": t.ip, "hostname": t.hostname,
                 "duration_s": round(t.duration, 3),
                 "open_ports_count": len(t.open_ports),
-                "ports": [],
-            }
-            for port, pi in sorted(t.ports.items()):
-                if pi.state == "open":
-                    td["ports"].append({
-                        "port": port,
-                        "protocol": pi.protocol.value,
-                        "state": pi.state,
-                        "service": pi.service,
-                        "service_version": pi.service_version,
-                        "banner": (pi.banner or "")[:500],
-                        "tls_info": pi.tls_info,
-                        "response_time_ms": round(pi.response_time, 2),
-                        "confidence": round(pi.confidence, 2),
-                        "confidence_level": pi.confidence_level.name,
-                        "os_hint": pi.os_hint,
-                        "cpe": pi.cpe,
-                        "tags": pi.tags,
-                        "top_matches": [
-                            {"service": m.service, "confidence": round(m.confidence, 2),
-                             "version": m.version, "match_type": m.match_type}
-                            for m in sorted(pi.matches, key=lambda x: -x.confidence)[:5]
-                        ],
-                    })
-            data["targets"].append(td)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-
-    def _save_csv(self, targets: List[ScanTarget], path: str):
-        with open(path, "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            w.writerow(["Host", "IP", "Port", "Protocol", "State", "Service",
-                        "Version", "Banner", "Confidence%", "Level",
-                        "OS Hint", "CPE", "TLS Subject", "Response_ms"])
-            for t in targets:
-                for port, pi in sorted(t.ports.items()):
-                    if pi.state == "open":
-                        w.writerow([
-                            t.host, t.ip, port,
-                            pi.protocol.value.upper(), pi.state,
-                            pi.service or "",
-                            pi.service_version or "",
-                            (pi.banner or "")[:100],
-                            round(pi.confidence, 1),
-                            pi.confidence_level.name,
-                            pi.os_hint or "",
-                            pi.cpe or "",
-                            pi.tls_info.get("subject", "") if pi.tls_info else "",
-                            round(pi.response_time, 2),
-                        ])
-
-    def _save_txt(self, targets: List[ScanTarget], path: str):
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(f"{TOOL_NAME} v{VERSION} — Service Scan Results\n")
-            f.write(f"Author  : {SIGNATURE}  |  {WEBSITE}\n")
-            f.write(f"Date    : {now_str()}\n")
-            f.write("=" * 68 + "\n\n")
-            for t in targets:
-                f.write(f"Target : {t.host} ({t.ip})\n")
-                if t.hostname and t.hostname != t.ip:
-                    f.write(f"rDNS   : {t.hostname}\n")
-                f.write("-" * 44 + "\n")
-                for port, pi in sorted(t.ports.items()):
-                    if pi.state == "open":
-                        svc  = pi.service or "Unknown"
-                        ver  = f" {pi.service_version}" if pi.service_version else ""
-                        conf = f" ({pi.confidence:.0f}%)" if pi.confidence else ""
-                        f.write(f"  {port}/{pi.protocol.value.upper():<5}  "
-                                f"{svc}{ver}{conf}  {pi.response_time:.2f}ms\n")
-                        if pi.tls_info and pi.tls_info.get("subject"):
-                            f.write(f"         TLS: {pi.tls_info['subject'][:60]}\n")
-                f.write("\n")
-
-    def _save_html(self, targets: List[ScanTarget], path: str):
-        total_open = sum(len(t.open_ports) for t in targets)
-        rows = ""
-        for t in targets:
-            for port, pi in sorted(t.ports.items()):
-                if pi.state != "open":
-                    continue
-                svc  = pi.service or "Unknown"
-                ver  = pi.service_version or ""
-                conf = f"{pi.confidence:.0f}%" if pi.confidence else "—"
-                lvl  = pi.confidence_level.name
-                clr  = {"CRITICAL": "#e74c3c", "HIGH": "#e67e22",
-                        "MEDIUM": "#f1c40f", "LOW": "#95a5a6",
-                        "GUESS": "#7f8c8d", "NONE": "#bdc3c7"}.get(lvl, "#aaa")
-                tls  = pi.tls_info.get("subject", "")[:50] if pi.tls_info else ""
-                rows += (f"<tr>"
-                         f"<td>{t.host}</td><td>{t.ip}</td>"
-                         f"<td>{port}</td><td>{pi.protocol.value.upper()}</td>"
-                         f"<td>{svc}</td><td>{ver}</td>"
-                         f"<td style='color:{clr};font-weight:bold'>{conf}</td>"
-                         f"<td style='color:{clr}'>{lvl}</td>"
-                         f"<td>{pi.os_hint or ''}</td>"
-                         f"<td title='{tls}'>{tls[:35]}{'…' if len(tls)>35 else ''}</td>"
-                         f"<td>{pi.response_time:.1f}ms</td>"
-                         f"</tr>\n")
-        html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{TOOL_NAME} v{VERSION} — Scan Report</title>
-<style>
-  *{{box-sizing:border-box;margin:0;padding:0}}
-  body{{background:#0d1117;color:#c9d1d9;font-family:'Segoe UI',monospace;padding:20px}}
-  h1{{color:#58a6ff;font-size:1.8rem;margin-bottom:4px}}
-  .meta{{color:#8b949e;font-size:.85rem;margin-bottom:24px}}
-  .stats{{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:24px}}
-  .stat{{background:#161b22;border:1px solid #30363d;border-radius:8px;
-         padding:12px 20px;text-align:center}}
-  .stat-val{{font-size:1.6rem;font-weight:700;color:#58a6ff}}
-  .stat-lbl{{font-size:.75rem;color:#8b949e;margin-top:2px}}
-  table{{width:100%;border-collapse:collapse;font-size:.84rem}}
-  th{{background:#161b22;color:#58a6ff;padding:10px 12px;
-      text-align:left;border-bottom:2px solid #21262d;position:sticky;top:0}}
-  td{{padding:8px 12px;border-bottom:1px solid #21262d}}
-  tr:hover td{{background:#161b22}}
-  .footer{{margin-top:24px;color:#8b949e;font-size:.8rem;text-align:center}}
-</style>
-</head>
-<body>
-<h1>🦉 {TOOL_NAME} v{VERSION}</h1>
-<div class="meta">{SIGNATURE} · {WEBSITE} · {now_str()}</div>
-<div class="stats">
-  <div class="stat"><div class="stat-val">{len(targets)}</div><div class="stat-lbl">Targets</div></div>
-  <div class="stat"><div class="stat-val">{total_open}</div><div class="stat-lbl">Open Ports</div></div>
-  <div class="stat"><div class="stat-val">{self.stats["services_identified"]}</div><div class="stat-lbl">Services</div></div>
-  <div class="stat"><div class="stat-val">{self.stats["tls_certs"]}</div><div class="stat-lbl">TLS Certs</div></div>
-</div>
-<table>
-<thead><tr>
-  <th>Host</th><th>IP</th><th>Port</th><th>Proto</th>
-  <th>Service</th><th>Version</th><th>Confidence</th><th>Level</th>
-  <th>OS Hint</th><th>TLS Subject</th><th>Response</th>
-</tr></thead>
-<tbody>
-{rows}
-</tbody>
-</table>
-<div class="footer">Generated by {TOOL_NAME} v{VERSION} · {WEBSITE}</div>
-</body>
-</html>"""
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(html)
+                "ports": [{
+                    "port": pi.port,
+                    "protocol": pi.protocol.value,
+                    "state": pi.state,
+                    "service": pi.service,
+                    "service_version": pi.service_version,
+                    "banner": (pi.banner or "")[:500],
+                    "tls_info": pi.tls_info,
+                    "response_time_ms": round(pi.response_time, 2),
+                    "confidence": round(pi.confidence, 2),
+                    "confidence_level": pi.confidence_level.name,
+                    "os_hint": pi.os_hint,
+                    "cpe": pi.cpe,
+                    "tags": sorted(pi.tags),
+                    "top_matches": [
+                        {"service": m.service, "confidence": round(m.confidence, 2),
+                         "version": m.version, "match_type": m.match_type}
+                        for m in sorted(pi.matches, key=lambda x: -x.confidence)[:5]
+                    ],
+                } for pi in t.in_state("open")],
+            } for t in targets],
+        }
